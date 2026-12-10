@@ -634,6 +634,9 @@ def _comfy_env() -> dict[str, str]:
       ``UnicodeEncodeError`` printing the UTF-8 catalog output and wedges, so the
       discovery tools present as a 60s timeout. UTF-8 is already the practical
       default on macOS/Linux, so this is a no-op there.
+    - ``COMFY_OBJECT_INFO_ALLOW_HOSTS`` gains the host of the named instance
+      this call is routed to, and only that one — see
+      :func:`target._with_instance_object_info_host`.
     - ``GIT_TERMINAL_PROMPT=0`` / ``PIP_NO_INPUT=1`` — never let a child stop to
       ask a question. This is an MCP **stdio** server, so the parent's stdin is
       the JSON-RPC transport; both spawn sites therefore pass
@@ -719,7 +722,7 @@ def _comfy_env() -> dict[str, str]:
             entries = path.split(os.pathsep) if path else []
             if not entries or entries[0] != bin_dir:
                 env["PATH"] = bin_dir + (os.pathsep + path if path else "")
-    return env
+    return target._with_instance_object_info_host(env)
 
 
 def _project_root() -> str | None:

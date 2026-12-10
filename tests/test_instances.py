@@ -413,6 +413,37 @@ def test_sync_tool_gets_the_instance_through_mcp(instances, patched_run):
     assert target._INSTANCE_OVERRIDE.get() is None
 
 
+def test_instance_host_is_allowed_for_object_info_only_in_scope(instances, monkeypatch):
+    """comfy-cli reads /object_info off-box only for a listed host: list just this one."""
+    monkeypatch.delenv(target.OBJECT_INFO_ALLOW_HOSTS_ENV, raising=False)
+    assert target.OBJECT_INFO_ALLOW_HOSTS_ENV not in server._comfy_env()
+    with target._use_instance("gpu3"):
+        assert server._comfy_env()[target.OBJECT_INFO_ALLOW_HOSTS_ENV] == "gpu2.example"
+
+    monkeypatch.setenv(target.OBJECT_INFO_ALLOW_HOSTS_ENV, "lab.example, GPU2.example")
+    with target._use_instance("gpu2"):
+        # inherited list kept; the host is not listed twice (case-insensitive)
+        assert (
+            server._comfy_env()[target.OBJECT_INFO_ALLOW_HOSTS_ENV]
+            == "lab.example,GPU2.example"
+        )
+    assert (
+        server._comfy_env()[target.OBJECT_INFO_ALLOW_HOSTS_ENV]
+        == "lab.example, GPU2.example"
+    )
+
+
+def test_lookup_spawn_carries_the_allowlisted_host(instances, monkeypatch, patched_run):
+    monkeypatch.delenv(target.OBJECT_INFO_ALLOW_HOSTS_ENV, raising=False)
+    calls = patched_run(envelope(data=[]))
+
+    server.nodes(action="search", query="KSampler", instance="gpu3")
+    server.nodes(action="search", query="KSampler")
+
+    assert calls[0]["env"][target.OBJECT_INFO_ALLOW_HOSTS_ENV] == "gpu2.example"
+    assert target.OBJECT_INFO_ALLOW_HOSTS_ENV not in calls[1]["env"]
+
+
 # --- MCP surface -----------------------------------------------------------
 
 

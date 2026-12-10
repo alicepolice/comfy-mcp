@@ -795,7 +795,11 @@ the configured names under `instances` (`name -> host:port`).
   before sending it there (`validate_workflow(path, instance=...)`). `COMFYUI_URL` still does not
   reach these: without `instance` they describe comfy-cli's own target, as documented below.
   `system_stats`/`free_memory` need a comfy-cli whose `system-stats`/`free` take `--host`/`--port`;
-  with an older one the call says so instead of answering for the wrong machine.
+  with an older one the call says so instead of answering for the wrong machine. comfy-cli reads a
+  node catalog (`nodes`, `validate_workflow`, the slot tools) from a non-loopback host only when it
+  is listed in `COMFY_OBJECT_INFO_ALLOW_HOSTS` (its SSRF guard); for a call routed to an instance,
+  this server lists that instance's host — only that one — in the child's environment. A comfy-cli
+  that does not read the variable keeps refusing with its own "non-loopback host" error.
 
 - Names are 1–64 letters, digits, `_`, `.` or `-`; `default` is reserved. Every URL obeys the
   `COMFYUI_URL` rules above, and the error names the entry (`COMFY_MCP_INSTANCES['gpu2']`). An

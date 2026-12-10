@@ -185,6 +185,34 @@ _INSTANCE_ONLY_VERBS = frozenset(
 )
 
 
+# comfy-cli refuses to read a node catalog (/object_info) from a non-loopback
+# host in local mode — an SSRF guard — unless the host is listed here. That
+# blocks `nodes`/`validate_workflow` on a named instance on another machine,
+# though comfy-cli already submits jobs, uploads and reads stats there. So a
+# call routed to an instance lists THAT instance's host, and nothing else: the
+# operator named it in COMFY_MCP_INSTANCES as a ComfyUI to run workflows on.
+# Needs a comfy-cli that reads the variable; an older one keeps refusing.
+OBJECT_INFO_ALLOW_HOSTS_ENV = "COMFY_OBJECT_INFO_ALLOW_HOSTS"
+
+
+def _with_instance_object_info_host(env: dict[str, str]) -> dict[str, str]:
+    """*env* with the routed instance's host added to the object_info allowlist.
+
+    Unchanged (the same dict) when no instance is selected, so the default
+    spawn environment stays byte-identical. An inherited list is kept and the
+    host appended once.
+    """
+    override = _INSTANCE_OVERRIDE.get()
+    if override is None:
+        return env
+    host = override[0]
+    listed = [h.strip() for h in env.get(OBJECT_INFO_ALLOW_HOSTS_ENV, "").split(",")]
+    listed = [h for h in listed if h]
+    if host.lower() not in {h.lower() for h in listed}:
+        listed.append(host)
+    return {**env, OBJECT_INFO_ALLOW_HOSTS_ENV: ",".join(listed)}
+
+
 def _instance_only_verb(args: tuple[str, ...]) -> bool:
     """True when ``args`` starts with a verb only a named instance redirects."""
     if (args[0], None) in _INSTANCE_ONLY_VERBS:
