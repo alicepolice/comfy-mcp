@@ -20,7 +20,12 @@ public name in this module.
 
 from __future__ import annotations
 
+import contextvars
+import json
 import os
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urlparse
 
@@ -132,6 +137,128 @@ _REMOTE_SHARED_MODELS_TRUE = frozenset({"1", "true", "yes", "on"})
 _TARGET_AWARE_SUBCOMMANDS = frozenset({"run", "run-template", "jobs", "upload"})
 
 
+# Named instances: ONE server, several ComfyUIs. ``COMFY_MCP_INSTANCES`` holds a
+# JSON object mapping a short name to a ComfyUI URL, e.g.
+# ``{"gpu2": "http://<host>:8188", "gpu3": "http://<host>:8189"}``. The
+# submit/poll/upload tools take an ``instance`` argument naming one of them;
+# for that call only, :func:`_comfy_target` resolves to it instead of
+# ``COMFYUI_URL``/``COMFYUI_HOST`` or the local default. Every entry obeys the
+# ``COMFYUI_URL`` rules (:func:`_parse_target_url`). The override lives in a
+# context variable, so concurrent calls on different instances cannot cross,
+# and it only reaches the verbs :func:`_with_target` already forwards: the
+# lifecycle, discovery and catalog tools take no ``instance`` and keep
+# describing THIS machine.
+INSTANCES_ENV = "COMFY_MCP_INSTANCES"
+DEFAULT_INSTANCE = "default"
+_INSTANCE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_INSTANCE_OVERRIDE: contextvars.ContextVar[tuple[str, int, str] | None] = (
+    contextvars.ContextVar("comfy_mcp_instance", default=None)
+)
+
+
+def _configured_instances() -> dict[str, str]:
+    """The ``name -> URL`` map from :data:`INSTANCES_ENV`; ``{}`` when unset.
+
+    Raises :class:`ComfyCliError` on a set but malformed value — not JSON, not
+    an object, a name outside ``[A-Za-z0-9_.-]`` (1-64 chars, alphanumeric
+    first), the reserved :data:`DEFAULT_INSTANCE`, or an empty / non-string URL.
+    URLs themselves are checked when an instance is used.
+    """
+    raw = os.environ.get(INSTANCES_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ComfyCliError(
+            f"{INSTANCES_ENV} is not valid JSON ({exc}). Expected an object "
+            'such as {"gpu2": "http://<host>:8188"}.'
+        ) from exc
+    if not isinstance(data, dict):
+        raise ComfyCliError(
+            f"{INSTANCES_ENV} must be a JSON object mapping names to ComfyUI "
+            f"URLs, got {type(data).__name__}."
+        )
+    instances: dict[str, str] = {}
+    for name, url in data.items():
+        if not _INSTANCE_NAME_RE.fullmatch(name) or name == DEFAULT_INSTANCE:
+            raise ComfyCliError(
+                f"{INSTANCES_ENV} has an invalid instance name {name!r}: use 1-64 "
+                "letters, digits, '_', '.' or '-' (starting with a letter or "
+                f"digit), and not the reserved {DEFAULT_INSTANCE!r}."
+            )
+        if not isinstance(url, str) or not url.strip():
+            raise ComfyCliError(
+                f"{INSTANCES_ENV}[{name!r}] must be a non-empty URL string."
+            )
+        instances[name] = url.strip()
+    return instances
+
+
+def _resolve_instance(name: str) -> tuple[str, int, str] | None:
+    """``(host, port, source)`` for instance ``name``; None for the default.
+
+    An empty name or :data:`DEFAULT_INSTANCE` selects no override, so the call
+    follows ``COMFYUI_URL``/``COMFYUI_HOST`` or the local default exactly as
+    before. An unknown name raises, listing the configured ones.
+    """
+    name = (name or "").strip()
+    if not name or name == DEFAULT_INSTANCE:
+        return None
+    instances = _configured_instances()
+    url = instances.get(name)
+    if url is None:
+        known = ", ".join(sorted(instances)) or f"none ({INSTANCES_ENV} is unset)"
+        raise ComfyCliError(
+            f"Unknown ComfyUI instance {name!r}. Configured instances: {known}. "
+            f"Omit `instance` (or pass {DEFAULT_INSTANCE!r}) for this server's "
+            "default target."
+        )
+    host, port, _label = _parse_target_url(url, f"{INSTANCES_ENV}[{name!r}]")
+    return host, port, f"{INSTANCES_ENV}:{name}"
+
+
+@contextmanager
+def _use_instance(name: str) -> Iterator[None]:
+    """Route the target-aware verbs to instance ``name`` for this context.
+
+    Resolves (and so validates) the name BEFORE yielding, so an unknown or
+    malformed instance fails the call before anything is spawned.
+    """
+    resolved = _resolve_instance(name)
+    token = _INSTANCE_OVERRIDE.set(resolved) if resolved is not None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _INSTANCE_OVERRIDE.reset(token)
+
+
+def _instances_report() -> dict[str, Any] | None:
+    """``server_info``'s ``instances`` block, or None when none are configured.
+
+    Each name maps to its redacted ``host:port``; an entry whose URL fails the
+    ``COMFYUI_URL`` rules carries its error instead, and a malformed
+    :data:`INSTANCES_ENV` as a whole becomes an error-shaped block rather than
+    a raise, the way ``comfy_target`` reports a malformed ``COMFYUI_URL``.
+    """
+    try:
+        instances = _configured_instances()
+    except ComfyCliError as exc:
+        return {"error": str(exc)}
+    if not instances:
+        return None
+    report: dict[str, Any] = {}
+    for name, url in instances.items():
+        try:
+            host, port, _label = _parse_target_url(url, f"{INSTANCES_ENV}[{name!r}]")
+        except ComfyCliError as exc:
+            report[name] = {"error": str(exc)}
+        else:
+            report[name] = _format_target_endpoint(_redact_target_host(host), port)
+    return report
+
+
 def _strip_brackets(host: str) -> str:
     """Strip surrounding ``[...]`` from a bracketed IPv6 host for consistency.
 
@@ -183,11 +310,71 @@ def _redact_config_url(url: str) -> str:
     return f"{masked[: cut + 1]}<redacted>"
 
 
+def _parse_target_url(url: str, label: str) -> tuple[str, int, str]:
+    """Parse one ComfyUI URL into ``(host, port, label)``, or raise.
+
+    The ``COMFYUI_URL`` rules, shared with the named instances in
+    :data:`INSTANCES_ENV`; ``label`` names the setting in every error.
+    """
+    # urlparse needs a scheme to populate .hostname/.port; a bare
+    # "host:port" is otherwise read as scheme:path. Prefix "//" so a
+    # scheme-less value parses as a netloc. urlparse itself raises
+    # ValueError on a malformed value (e.g. an unbalanced IPv6 bracket
+    # "http://[::1"), so it lives inside the try alongside the .port access.
+    try:
+        parsed = urlparse(url if "://" in url else f"//{url}")
+        host, port = parsed.hostname, parsed.port
+    except ValueError as exc:  # bad port, or malformed URL (IPv6 brackets)
+        raise ComfyCliError(
+            f"{label} is malformed: {_redact_config_url(url)!r} ({exc})."
+        ) from exc
+    if parsed.scheme and parsed.scheme != "http":
+        raise ComfyCliError(
+            f"{label} scheme {parsed.scheme!r} is not supported "
+            f"({_redact_config_url(url)!r}): comfy-cli's --host/--port speak plain "
+            "http only, so an https:// target would be silently downgraded. "
+            "Use http://<host>:<port>."
+        )
+    if parsed.path not in ("", "/"):
+        raise ComfyCliError(
+            f"{label} must not include a path ({_redact_config_url(url)!r}): "
+            "comfy-cli forwards only host/port, so a reverse-proxy base path "
+            f"would be dropped. Point {label} at the bare host:port."
+        )
+    # `params` is the `;token=abc` spelling: `urlparse` splits it off the
+    # last path segment, so `http://host:8188/;token=abc` leaves `path` at
+    # "/" and slips past the check above. Same silent drop, same rejection.
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ComfyCliError(
+            f"{label} must not include a query or fragment "
+            f"({_redact_config_url(url)!r}): comfy-cli forwards only "
+            "host/port, so a query or fragment (e.g. a proxy auth "
+            "?token=...) would be silently dropped. The ';token=...' "
+            "spelling goes the same way — it is a path parameter, so it is "
+            "neither the path this checks above nor a query. Point "
+            f"{label} at the bare host:port and carry the credential "
+            "another way."
+        )
+    if not host:
+        raise ComfyCliError(
+            f"{label} is set but names no host: {_redact_config_url(url)!r}. "
+            "Use e.g. http://<host>:8188 (or set COMFYUI_HOST/COMFYUI_PORT)."
+        )
+    # `port or DEFAULT` alone would treat an explicit :0 as absent and
+    # silently target 8188; reject it to match the COMFYUI_PORT path.
+    if port == 0:
+        raise ComfyCliError(
+            f"{label} port is out of range (1-65535): {_redact_config_url(url)!r}."
+        )
+    return _strip_brackets(host), port or DEFAULT_COMFYUI_PORT, label
+
+
 def _comfy_target() -> tuple[str, int, str] | None:
     """Resolve the configured ComfyUI ``(host, port, source)``, or None for local.
 
-    Precedence: ``COMFYUI_URL`` (a full URL, parsed into host + port) wins;
-    otherwise ``COMFYUI_HOST`` (+ optional ``COMFYUI_PORT``, default
+    Precedence: an instance selected for the current call
+    (:func:`_use_instance`) wins; then ``COMFYUI_URL`` (a full URL, parsed into
+    host + port); otherwise ``COMFYUI_HOST`` (+ optional ``COMFYUI_PORT``, default
     :data:`DEFAULT_COMFYUI_PORT`). Returns ``None`` when nothing is set, so the
     tools stay byte-identical to the local-only default (no ``--host`` forwarded,
     comfy-cli's own 127.0.0.1:8188). Raises :class:`ComfyCliError` on a set but
@@ -200,59 +387,12 @@ def _comfy_target() -> tuple[str, int, str] | None:
     reverse-proxy path, or an auth proxy's token would be quietly downgraded to a
     plain unauthenticated request against the bare host.
     """
+    override = _INSTANCE_OVERRIDE.get()
+    if override is not None:
+        return override
     url = os.environ.get("COMFYUI_URL", "").strip()
     if url:
-        # urlparse needs a scheme to populate .hostname/.port; a bare
-        # "host:port" is otherwise read as scheme:path. Prefix "//" so a
-        # scheme-less value parses as a netloc. urlparse itself raises
-        # ValueError on a malformed value (e.g. an unbalanced IPv6 bracket
-        # "http://[::1"), so it lives inside the try alongside the .port access.
-        try:
-            parsed = urlparse(url if "://" in url else f"//{url}")
-            host, port = parsed.hostname, parsed.port
-        except ValueError as exc:  # bad port, or malformed URL (IPv6 brackets)
-            raise ComfyCliError(
-                f"COMFYUI_URL is malformed: {_redact_config_url(url)!r} ({exc})."
-            ) from exc
-        if parsed.scheme and parsed.scheme != "http":
-            raise ComfyCliError(
-                f"COMFYUI_URL scheme {parsed.scheme!r} is not supported "
-                f"({_redact_config_url(url)!r}): comfy-cli's --host/--port speak plain "
-                "http only, so an https:// target would be silently downgraded. "
-                "Use http://<host>:<port>."
-            )
-        if parsed.path not in ("", "/"):
-            raise ComfyCliError(
-                f"COMFYUI_URL must not include a path ({_redact_config_url(url)!r}): "
-                "comfy-cli forwards only host/port, so a reverse-proxy base path "
-                "would be dropped. Point COMFYUI_URL at the bare host:port."
-            )
-        # `params` is the `;token=abc` spelling: `urlparse` splits it off the
-        # last path segment, so `http://host:8188/;token=abc` leaves `path` at
-        # "/" and slips past the check above. Same silent drop, same rejection.
-        if parsed.query or parsed.fragment or parsed.params:
-            raise ComfyCliError(
-                f"COMFYUI_URL must not include a query or fragment "
-                f"({_redact_config_url(url)!r}): comfy-cli forwards only "
-                "host/port, so a query or fragment (e.g. a proxy auth "
-                "?token=...) would be silently dropped. The ';token=...' "
-                "spelling goes the same way — it is a path parameter, so it is "
-                "neither the path this checks above nor a query. Point "
-                "COMFYUI_URL at the bare host:port and carry the credential "
-                "another way."
-            )
-        if not host:
-            raise ComfyCliError(
-                f"COMFYUI_URL is set but names no host: {_redact_config_url(url)!r}. "
-                "Use e.g. http://<host>:8188 (or set COMFYUI_HOST/COMFYUI_PORT)."
-            )
-        # `port or DEFAULT` alone would treat an explicit :0 as absent and
-        # silently target 8188; reject it to match the COMFYUI_PORT path.
-        if port == 0:
-            raise ComfyCliError(
-                f"COMFYUI_URL port is out of range (1-65535): {_redact_config_url(url)!r}."
-            )
-        return _strip_brackets(host), port or DEFAULT_COMFYUI_PORT, "COMFYUI_URL"
+        return _parse_target_url(url, "COMFYUI_URL")
 
     host = os.environ.get("COMFYUI_HOST", "").strip()
     raw_port = os.environ.get("COMFYUI_PORT", "").strip()

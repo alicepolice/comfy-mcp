@@ -74,7 +74,15 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # omits it hands the user a canvas that doesn't say what each step does; and
 # its invented class_types need the `validate_workflow` pointer the existing
 # missing-nodes bullet doesn't cover. Measured ~15,916 after the edit.
-_BUDGET_TOKENS = 15_950
+#
+# 15,950 -> 16,100 for named instances (`COMFY_MCP_INSTANCES`, +~135 tokens):
+# one `instance` line on `run_workflow`/`run_template`/`generate_image`/
+# `upload_file` and one `server_info` bullet. Not inferable elsewhere: the
+# argument is how ONE server drives several ComfyUIs, and an agent that does
+# not know `job` must get the same name polls a queue the job was never on.
+# `job`'s own docstring is untouched (it sits at its 300-token cap). Measured
+# ~16,051 after the edit.
+_BUDGET_TOKENS = 16_100
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

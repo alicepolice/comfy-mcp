@@ -160,13 +160,15 @@ def _clear_comfyui_target_env(monkeypatch):
     something in company with those three: it is the operator's assertion that
     this machine's models dir IS the configured remote's, and an ambient ``1``
     would silently disarm ``download_model``'s remote guard in the very tests
-    that exist to prove it fires.
+    that exist to prove it fires. ``COMFY_MCP_INSTANCES`` is cleared too so an
+    ambient registry cannot leak into the named-instance tests.
     """
     for var in (
         "COMFYUI_URL",
         "COMFYUI_HOST",
         "COMFYUI_PORT",
         target.REMOTE_SHARED_MODELS_ENV,
+        target.INSTANCES_ENV,
     ):
         monkeypatch.delenv(var, raising=False)
 

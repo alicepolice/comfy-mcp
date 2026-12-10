@@ -61,8 +61,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import functools
+import inspect
 import ipaddress
 import json
 import logging
@@ -299,10 +301,45 @@ def _in_generate_pool(func, *args, **kwargs):
     """Off-load the blocking `comfy generate` run to the dedicated pool.
 
     Mirrors :func:`asyncio.to_thread` but targets :data:`_GENERATE_EXECUTOR`.
-    ``run_in_executor`` takes no keyword arguments, so they are bound here.
+    ``run_in_executor`` takes no keyword arguments, so they are bound here, and
+    it copies no context, so the caller's is carried over as ``to_thread`` does
+    — that is what lets a named instance (:func:`_routes_instance`) reach the run.
     """
     call = functools.partial(func, *args, **kwargs)
-    return asyncio.get_running_loop().run_in_executor(_GENERATE_EXECUTOR, call)
+    context = contextvars.copy_context()
+    return asyncio.get_running_loop().run_in_executor(
+        _GENERATE_EXECUTOR, context.run, call
+    )
+
+
+def _routes_instance(fn):
+    """Give an async tool an optional keyword ``instance`` (``COMFY_MCP_INSTANCES``).
+
+    The tool runs inside :func:`target._use_instance`, so the verbs
+    :func:`target._with_target` forwards (``run``/``run-template``/``jobs``/
+    ``upload``) go to that ComfyUI for this call only; an unknown name fails
+    before anything is spawned. The published signature is the tool's own,
+    evaluated (``inspect.signature`` does not evaluate a ``__signature__``),
+    plus ``instance: str = ""``, so the MCP schema carries the argument while
+    the tool body never sees it. Apply BELOW ``@mcp.tool()``.
+    """
+    sig = inspect.signature(fn, eval_str=True)
+    if "instance" in sig.parameters:
+        raise TypeError(f"{fn.__name__} already has an 'instance' parameter")
+    instance_param = inspect.Parameter(
+        "instance", inspect.Parameter.KEYWORD_ONLY, default="", annotation=str
+    )
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, instance: str = "", **kwargs: Any) -> Any:
+        with target._use_instance(instance):
+            return await fn(*args, **kwargs)
+
+    wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
+        parameters=[*sig.parameters.values(), instance_param]
+    )
+    wrapper.__annotations__ = {**fn.__annotations__, "instance": "str"}
+    return wrapper
 
 
 # Bound how long cleanup will block joining the parked stderr reader. `proc.kill`
@@ -3393,6 +3430,8 @@ def server_info() -> Any:
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
+        - ``instances`` (name -> host:port) when ``COMFY_MCP_INSTANCES`` is
+          set: the values the ``instance`` argument takes.
 
         ``config.background``, when a background server is recorded, reports
         the pid comfy-cli verified is LISTENING on that port, with the pid it
@@ -3446,6 +3485,9 @@ def server_info() -> Any:
                     "state file the submit wrote.)"
                 ),
             }
+    instances = target._instances_report()
+    if instances is not None:
+        report["instances"] = instances
     return report
 
 
@@ -4121,6 +4163,7 @@ async def auth_login() -> Any:
 
 
 @mcp.tool()
+@_routes_instance
 async def run_workflow(
     workflow_path: str,
     wait: bool = True,
@@ -4153,6 +4196,8 @@ async def run_workflow(
             credits when run. Set True ONLY when the user has actually agreed
             to spend — never merely to clear an error. Free workflows are
             never gated by this.
+        instance: a ``server_info`` ``instances`` name to run on, else the
+            default; pass the same one to ``job``.
 
     Gotchas:
         - Without consent, a paid workflow fails CLOSED
@@ -4423,6 +4468,7 @@ def _t2i_config() -> tuple[str, str, str]:
 
 
 @mcp.tool()
+@_routes_instance
 async def generate_image(
     prompt: str,
     checkpoint: str | None = None,
@@ -4446,6 +4492,8 @@ async def generate_image(
         timeout_seconds: bounds this wait when ``wait=True``. Default 60s:
             your client's own transport cap (seen in the wild at 120-300s) is
             invisible here and the shorter wins, so it is the real ceiling.
+        instance: a ``server_info`` ``instances`` name to run on, else the
+            default; pass the same one to ``job``.
 
     Returns: ``run_workflow``'s shape (``prompt_id`` + outputs) when the run
     finishes in time. An expired wait is NOT a failure: it returns
@@ -6005,6 +6053,7 @@ async def _run_template_exec(
 # unrelated subsystem and wrongly refuse free, local-only template runs on a
 # CLI that lacks it.
 @mcp.tool()
+@_routes_instance
 async def run_template(
     name: str,
     params: dict[str, Any] | None = None,
@@ -6032,6 +6081,8 @@ async def run_template(
             result. If False, submit ``--async`` and return a ``prompt_id`` to
             poll — preferred for long (video) runs.
         timeout_seconds: bounds this call's wall clock (default 600s).
+        instance: a ``server_info`` ``instances`` name to run on, else the
+            default; pass the same one to ``job``.
 
     Gotchas:
         - Without consent, a paid template fails CLOSED
@@ -6638,6 +6689,7 @@ _JOB_ACTIONS_TAKING_TIMEOUT = ("wait", "watch")
 
 
 @mcp.tool()
+@_routes_instance
 async def job(
     action: str = "status",
     prompt_id: str = "",
@@ -12612,6 +12664,7 @@ _UPLOAD_STDOUT_MAX_CHARS = 4 * 1024 * 1024
 
 
 @mcp.tool()
+@_routes_instance
 async def upload_file(paths: list[str], overwrite: bool = False) -> Any:
     """Upload files from this machine into the target ComfyUI's ``input`` directory.
 
@@ -12622,6 +12675,7 @@ async def upload_file(paths: list[str], overwrite: bool = False) -> Any:
     Args:
         overwrite: True replaces an existing file; False (default) keeps it
             and stores the upload under a deduplicated name.
+        instance: as in ``run_workflow`` — stage where it will run.
 
     Uploads to whichever ComfyUI this server targets (local, or a configured
     ``COMFYUI_URL``/``COMFYUI_HOST``) — needs comfy-cli >= 1.14.0 for the

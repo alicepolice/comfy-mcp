@@ -451,7 +451,7 @@ full cloud tool list, and the slash-command/prompt tables live.
   `server_info`. Nothing here starts ComfyUI implicitly.
 
 <details>
-<summary><strong>Optional environment variables</strong> (<code>COMFY_BIN</code>, <code>COMFY_API_KEY</code>, <code>COMFYUI_URL</code>, <code>COMFY_MCP_REMOTE_SHARED_MODELS</code>, <code>COMFY_LOCAL_URL</code>, <code>COMFY_T2I_TEMPLATE</code>; plus <code>COMFY_USER_AGENT</code>, which the server sets itself)</summary>
+<summary><strong>Optional environment variables</strong> (<code>COMFY_BIN</code>, <code>COMFY_API_KEY</code>, <code>COMFYUI_URL</code>, <code>COMFY_MCP_REMOTE_SHARED_MODELS</code>, <code>COMFY_MCP_INSTANCES</code>, <code>COMFY_LOCAL_URL</code>, <code>COMFY_T2I_TEMPLATE</code>; plus <code>COMFY_USER_AGENT</code>, which the server sets itself)</summary>
 
 <br>
 
@@ -483,6 +483,10 @@ full cloud tool list, and the slash-command/prompt tables live.
   machine's workspace models dir **is** the remote's — shared storage, e.g. an NFS / tailnet mount —
   to skip that guard and download as usual. Nothing else reads it, and it does nothing at all when
   no remote is configured.
+- **`COMFY_MCP_INSTANCES` (optional — several ComfyUIs from one server).** Read by **this
+  server**. A JSON object of `name -> URL`; the submit / job / upload tools then take an `instance`
+  argument naming one, per call. See **[Several ComfyUIs from one
+  server](#several-comfyuis-from-one-server-comfy_mcp_instances)**. Unset ⇒ nothing changes.
 - **`COMFY_LOCAL_URL` (optional — a ComfyUI on *this machine*, on a non-default port).** Read by
   **comfy-cli**, never by this server — it rides the environment passthrough, so setting it in the
   client `env` block re-points every tool. For a ComfyUI on this machine that isn't on
@@ -766,6 +770,35 @@ accept them — `comfy run`, `comfy run-template`, `comfy jobs …` and `comfy u
 that **submits a job, reads one back, or stages the files a job will read** targets the remote:
 `run_workflow`, `generate_image`, `run_template`, `job` (every action), `upload_file`. `server_info`
 reports the configured target under a `comfy_target` block.
+
+### Several ComfyUIs from one server (`COMFY_MCP_INSTANCES`)
+
+To drive more than one ComfyUI without registering one MCP server per box (and paying for every
+tool description once per copy), name them in **`COMFY_MCP_INSTANCES`**, a JSON object of
+`name -> URL`:
+
+```json
+"env": { "COMFY_MCP_INSTANCES": "{\"gpu2\": \"http://gpu-box:8188\", \"gpu3\": \"http://gpu-box:8189\"}" }
+```
+
+The same five tools then take an optional **`instance`** argument: `run_workflow`,
+`generate_image`, `run_template`, `job` and `upload_file`. For that call only, the forwarded
+`--host`/`--port` come from the named entry; omit it (or pass `"default"`) and the call follows
+`COMFYUI_URL`/`COMFYUI_HOST` or the local default exactly as before. Submit, poll and upload with
+the **same** `instance` — a `prompt_id` only means something to the ComfyUI that issued it.
+`server_info` lists the configured names under `instances` (`name -> host:port`).
+
+- Names are 1–64 letters, digits, `_`, `.` or `-`; `default` is reserved. Every URL obeys the
+  `COMFYUI_URL` rules above, and the error names the entry (`COMFY_MCP_INSTANCES['gpu2']`). An
+  unknown name fails before anything is spawned and lists the configured ones.
+- The choice lives in a context variable, so concurrent calls on different instances never cross.
+- Everything in **Not remoted** below still applies: the lifecycle, discovery and catalog tools take
+  no `instance` and act on **this** machine, so configuring instances never redirects a
+  `stop_comfyui` or an `install_node` to the wrong box.
+- `fetch_outputs` takes no `instance`: `comfy download` finds the job's machine from the state file
+  the submit wrote. For a job submitted with `wait=False` that file holds no outputs yet, and
+  comfy-cli up to 1.29.0 then asks the **local** default server instead of the job's own — use a
+  comfy-cli that asks the recorded host/port, or submit with `wait=True`.
 
 That set is deliberately closed under submit-then-poll: a `prompt_id` only means something to the
 server that issued it, so a tool that submits and a tool that polls must never resolve to different
