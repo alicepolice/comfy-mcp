@@ -281,6 +281,18 @@ def test_generate_pool_carries_the_callers_context(instances):
     assert asyncio.run(probe()) == ("gpu2.example", 8189, "COMFY_MCP_INSTANCES:gpu3")
 
 
+def test_live_job_note_names_the_instance(instances):
+    """A timed-out run's handle is only pollable on the instance it ran on."""
+    default_note = server._live_job_note("p1")
+    with target._use_instance("gpu3"):
+        routed_note = server._live_job_note("p1")
+
+    assert "instance" not in default_note
+    assert "prompt_id 'p1' on instance 'gpu3'" in routed_note
+    for action in ("status", "wait", "watch", "cancel"):
+        assert f'job(action="{action}", instance="gpu3")' in routed_note
+
+
 # --- MCP surface -----------------------------------------------------------
 
 

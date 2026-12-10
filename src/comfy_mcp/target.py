@@ -234,6 +234,20 @@ def _use_instance(name: str) -> Iterator[None]:
             _INSTANCE_OVERRIDE.reset(token)
 
 
+def _active_instance() -> str | None:
+    """The instance name the current call is routed to, or None for the default.
+
+    Lets a message about a job submitted in this call (a ``wait=True`` that ran
+    out, say) name the instance its ``prompt_id`` lives on: polling it without
+    one would ask the default ComfyUI, which never saw it.
+    """
+    override = _INSTANCE_OVERRIDE.get()
+    prefix = f"{INSTANCES_ENV}:"
+    if override is None or not override[2].startswith(prefix):
+        return None
+    return override[2][len(prefix) :]
+
+
 def _instances_report() -> dict[str, Any] | None:
     """``server_info``'s ``instances`` block, or None when none are configured.
 

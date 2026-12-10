@@ -2746,13 +2746,17 @@ def _live_job_note(prompt_id: str) -> str:
     listening, which is exactly how a timed-out ``wait=True`` call used to leave
     a generation running with no handle to poll, collect or cancel it. One
     string, shared by the payload the timeout can RETURN and the message it can
-    RAISE, so the two cannot drift.
+    RAISE, so the two cannot drift. A call routed to a named instance says so
+    in every ``job`` it suggests: the ``prompt_id`` only exists there.
     """
+    instance = target._active_instance()
+    on = f" on instance {instance!r}" if instance else ""
+    arg = f", instance={json.dumps(instance)}" if instance else ""
     return (
-        f"The run was already submitted as prompt_id {prompt_id!r} and was NOT "
-        'cancelled — poll it with `job(action="status")` (or '
-        '`job(action="wait")` / `job(action="watch")`), collect its files with '
-        '`fetch_outputs`, and stop it with `job(action="cancel")`.'
+        f"The run was already submitted as prompt_id {prompt_id!r}{on} and was NOT "
+        f'cancelled — poll it with `job(action="status"{arg})` (or '
+        f'`job(action="wait"{arg})` / `job(action="watch"{arg})`), collect its files with '
+        f'`fetch_outputs`, and stop it with `job(action="cancel"{arg})`.'
     )
 
 
