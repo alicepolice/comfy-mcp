@@ -82,7 +82,14 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # not know `job` must get the same name polls a queue the job was never on.
 # `job`'s own docstring is untouched (it sits at its 300-token cap). Measured
 # ~16,051 after the edit.
-_BUDGET_TOKENS = 16_100
+#
+# 16,100 -> 16,200 for the read side of named instances: one short `instance`
+# line on `nodes`/`search_models`/`validate_workflow`/`list_workflow_slots`/
+# `set_workflow_slot` and a clause on `system_stats`/`free_memory`. Not
+# inferable elsewhere: those tools otherwise answer for THIS machine only, and
+# "does that box have the node / model / free VRAM" is the question an agent
+# needs answered before it submits there. Measured ~16,153 after the edit.
+_BUDGET_TOKENS = 16_200
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

@@ -30,7 +30,22 @@ _INSTANCES = {
     "gpu2": "http://gpu2.example:8188",
     "gpu3": "http://gpu2.example:8189",
 }
-_ROUTED_TOOLS = ("run_workflow", "run_template", "generate_image", "job", "upload_file")
+_ROUTED_TOOLS = (
+    "run_workflow",
+    "run_template",
+    "generate_image",
+    "job",
+    "upload_file",
+    # read side: answered BY the named instance (target._INSTANCE_ONLY_VERBS)
+    "nodes",
+    "search_models",
+    "validate_workflow",
+    "list_workflow_slots",
+    "set_workflow_slot",
+    "system_stats",
+    "free_memory",
+)
+_GPU3 = ["--host", "gpu2.example", "--port", "8189"]
 
 
 @pytest.fixture
@@ -291,6 +306,111 @@ def test_live_job_note_names_the_instance(instances):
     assert "prompt_id 'p1' on instance 'gpu3'" in routed_note
     for action in ("status", "wait", "watch", "cancel"):
         assert f'job(action="{action}", instance="gpu3")' in routed_note
+
+
+# --- the read side: lookups answered by the named instance -----------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("nodes", "search", "KSampler"),
+        ("nodes", "show", "KSampler"),
+        ("validate", "--workflow", "wf.json"),
+        ("workflow", "slots", "wf.json"),
+        ("workflow", "set-slot", "wf.json", "3.seed=1"),
+        ("models", "search", "--text", "flux"),
+        ("models", "list-folders"),
+        ("system-stats",),
+        ("free", "--unload-models"),
+    ],
+)
+def test_lookup_verbs_follow_a_named_instance_only(instances, monkeypatch, args):
+    """COMFYUI_URL never reaches them (upstream behavior); a named instance does."""
+    monkeypatch.setenv("COMFYUI_URL", "http://other.example:9001")
+    assert target._with_target(args) == args
+    with target._use_instance("gpu3"):
+        assert target._with_target(args) == (*args, *_GPU3)
+
+
+@pytest.mark.parametrize(
+    "args", [("workflow", "notes", "wf.json"), ("node", "install", "x"), ("env",)]
+)
+def test_verbs_without_host_flags_are_never_forwarded(instances, args):
+    with target._use_instance("gpu3"):
+        assert target._with_target(args) == args
+
+
+def test_lookup_tools_ask_the_named_instance(instances, patched_run, tmp_path):
+    workflow = tmp_path / "wf.json"
+    workflow.write_text("{}")
+    calls = patched_run(envelope(data={"valid": True}))
+
+    server.nodes(action="search", query="KSampler", instance="gpu3")
+    server.search_models(query="flux", instance="gpu3")
+    server.validate_workflow(str(workflow), instance="gpu3")
+    server.list_workflow_slots(str(workflow), instance="gpu3")
+    server.set_workflow_slot(str(workflow), ["3.seed=1"], instance="gpu3")
+    server.nodes(action="search", query="KSampler")
+
+    verbs = [c["cmd"][4:6] for c in calls]
+    assert ["nodes", "search"] in verbs and ["workflow", "set-slot"] in verbs
+    for call in calls[:-1]:
+        assert call["cmd"][-4:] == _GPU3, call["cmd"]
+    assert "--host" not in calls[-1]["cmd"]
+
+
+def test_system_stats_on_an_instance_carries_no_divergence_note(
+    instances, monkeypatch, patched_run
+):
+    """Asked directly, the numbers ARE that instance's: no comfy_target_note."""
+    monkeypatch.setenv("COMFYUI_URL", "http://other.example:9001")
+    calls = patched_run(envelope(data={"devices": [], "system": {}}))
+
+    on_instance = server.system_stats(instance="gpu3")
+    default = server.system_stats()
+    server.free_memory(instance="gpu3")
+
+    assert "comfy_target_note" not in on_instance
+    assert "comfy_target_note" in default  # COMFYUI_URL divergence still reported
+    assert calls[0]["cmd"][-4:] == _GPU3
+    assert "--host" not in calls[1]["cmd"]
+    assert calls[2]["cmd"][4] == "free" and calls[2]["cmd"][-4:] == _GPU3
+
+
+def test_old_comfy_cli_without_host_on_the_verb_says_so(instances, patched_run):
+    patched_run(
+        envelope(
+            ok=False,
+            error={
+                "code": "usage_error",
+                "message": "No such option: --host",
+                "hint": "run `comfy system-stats --help`",
+            },
+        ),
+        returncode=2,
+    )
+
+    with pytest.raises(
+        server.ComfyCliError, match="system_stats cannot ask instance 'gpu2'"
+    ):
+        server.system_stats(instance="gpu2")
+
+
+def test_sync_tool_gets_the_instance_through_mcp(instances, patched_run):
+    """The real MCP path for a sync tool: argument accepted, routed, not leaked."""
+    calls = patched_run(envelope(data=[]))
+
+    asyncio.run(
+        server.mcp.call_tool(
+            "nodes", {"action": "search", "query": "KSampler", "instance": "gpu3"}
+        )
+    )
+    asyncio.run(server.mcp.call_tool("nodes", {"action": "search", "query": "x"}))
+
+    assert calls[0]["cmd"][-4:] == _GPU3
+    assert "--host" not in calls[1]["cmd"]
+    assert target._INSTANCE_OVERRIDE.get() is None
 
 
 # --- MCP surface -----------------------------------------------------------

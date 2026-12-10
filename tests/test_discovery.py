@@ -1493,7 +1493,13 @@ def test_nodes_reject_embedded_nul(monkeypatch):
 # told the steps are type-checked links has no way to tell this tool's output
 # from that one. Measured ~505. The whole-server ceiling in
 # `test_payload_budget.py` was again NOT raised.
-_NODES_DOC_BUDGET_TOKENS = 508
+#
+# Raised 508 -> 530 for the one `instance` line (named instances, see
+# `COMFY_MCP_INSTANCES`): with several ComfyUIs configured, `nodes` reads the
+# one it is asked about, and an agent that is not told so cannot check another
+# machine's node set before sending it a workflow. ~20 tokens on a docstring
+# already at ~506. Measured ~526.
+_NODES_DOC_BUDGET_TOKENS = 530
 
 
 def test_nodes_tool_docstring_within_its_own_token_budget():

@@ -1206,11 +1206,13 @@ def test_slot_tools_advertise_the_union_item_type():
         assert model_schema["properties"]["address"]["type"] == "string"
         assert sorted(model_schema["required"]) == sorted(["address", value_field])
 
-    # No existing parameter was renamed or dropped.
+    # No existing parameter was renamed or dropped (`instance` is the one
+    # added: the named-instance routing every lookup tool takes).
     assert set(tools["set_workflow_slot"].input_schema["properties"]) == {
         "workflow_path",
         "overrides",
         "stdout",
+        "instance",
     }
     assert set(tools["vary_workflow"].input_schema["properties"]) == {
         "workflow_path",

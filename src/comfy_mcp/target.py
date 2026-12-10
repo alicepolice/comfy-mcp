@@ -155,6 +155,42 @@ _INSTANCE_OVERRIDE: contextvars.ContextVar[tuple[str, int, str] | None] = (
     contextvars.ContextVar("comfy_mcp_instance", default=None)
 )
 
+# Read-side verbs whose comfy-cli command takes --host/--port too, but which
+# COMFYUI_URL/COMFYUI_HOST deliberately do NOT reach: with a remote configured
+# they keep describing comfy-cli's own target (see _annotate_comfy_target), as
+# upstream documents. A NAMED instance does reach them, because the agent asked
+# about that ComfyUI by name: answering "which nodes / models / how much VRAM"
+# from a different machine would be the wrong answer, not a caveat. Keyed
+# (verb, subverb), subverb None for any. `system-stats` and `free` need a
+# comfy-cli whose commands take the flags; see _host_flag_unsupported.
+_INSTANCE_ONLY_VERBS = frozenset(
+    {
+        ("nodes", "search"),
+        ("nodes", "show"),
+        ("nodes", "ls"),
+        ("nodes", "upstream"),
+        ("nodes", "downstream"),
+        ("nodes", "path"),
+        ("nodes", "types"),
+        ("nodes", "categories"),
+        ("validate", None),
+        ("workflow", "slots"),
+        ("workflow", "set-slot"),
+        ("models", "search"),
+        ("models", "list-folder"),
+        ("models", "list-folders"),
+        ("system-stats", None),
+        ("free", None),
+    }
+)
+
+
+def _instance_only_verb(args: tuple[str, ...]) -> bool:
+    """True when ``args`` starts with a verb only a named instance redirects."""
+    if (args[0], None) in _INSTANCE_ONLY_VERBS:
+        return True
+    return len(args) > 1 and (args[0], args[1]) in _INSTANCE_ONLY_VERBS
+
 
 def _configured_instances() -> dict[str, str]:
     """The ``name -> URL`` map from :data:`INSTANCES_ENV`; ``{}`` when unset.
@@ -515,13 +551,32 @@ def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
     # download, the stop/logs lifecycle) that never touch the remote — they'd
     # otherwise raise ComfyCliError here despite ignoring the target entirely,
     # breaking the "local behavior unchanged" contract.
-    if not args or args[0] not in _TARGET_AWARE_SUBCOMMANDS:
+    if not args:
         return args
-    target = _comfy_target()
+    if args[0] in _TARGET_AWARE_SUBCOMMANDS:
+        target = _comfy_target()
+    elif _instance_only_verb(args):
+        # Only a named instance, never COMFYUI_URL: see _INSTANCE_ONLY_VERBS.
+        target = _INSTANCE_OVERRIDE.get()
+    else:
+        return args
     if target is None:
         return args
     host, port, _source = target
     return (*args, "--host", host, "--port", str(port))
+
+
+def _host_flag_unsupported(exc: ComfyCliError) -> bool:
+    """True when comfy-cli refused a forwarded ``--host`` as an unknown option.
+
+    comfy-cli reports an unknown option as a ``usage_error`` envelope (an older
+    one as a bare Click usage exit with no envelope). An instance routes
+    ``system-stats`` / ``free`` through flags an older comfy-cli lacks, so the
+    caller can say that instead of passing on "No such option: --host".
+    """
+    text = str(exc)
+    usage = exc.code == "usage_error" or (exc.no_envelope and exc.returncode == 2)
+    return usage and "No such option" in text and "--host" in text
 
 
 def _remote_shared_models_optin() -> bool:
@@ -751,6 +806,10 @@ def _annotate_comfy_target(payload: Any) -> Any:
     """
     if not isinstance(payload, dict) or _COMFY_TARGET_NOTE_KEY in payload:
         return payload
+    if _INSTANCE_OVERRIDE.get() is not None:
+        # A named instance was asked directly (see _INSTANCE_ONLY_VERBS), so
+        # there is no divergence to report.
+        return payload
     try:
         target = _comfy_target()
     except ComfyCliError as exc:
@@ -810,6 +869,9 @@ def _target_provenance_suffix() -> str:
     and this server cannot tell whether it does. What it rules out is the one
     wrong inference — that this error is a verdict on the configured target.
     """
+    if _INSTANCE_OVERRIDE.get() is not None:
+        # Aimed at the named instance itself: the error is about it.
+        return ""
     try:
         target = _comfy_target()
     except ComfyCliError as exc:

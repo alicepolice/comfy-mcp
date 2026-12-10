@@ -781,20 +781,29 @@ tool description once per copy), name them in **`COMFY_MCP_INSTANCES`**, a JSON 
 "env": { "COMFY_MCP_INSTANCES": "{\"gpu2\": \"http://gpu-box:8188\", \"gpu3\": \"http://gpu-box:8189\"}" }
 ```
 
-The same five tools then take an optional **`instance`** argument: `run_workflow`,
-`generate_image`, `run_template`, `job` and `upload_file`. For that call only, the forwarded
-`--host`/`--port` come from the named entry; omit it (or pass `"default"`) and the call follows
-`COMFYUI_URL`/`COMFYUI_HOST` or the local default exactly as before. Submit, poll and upload with
-the **same** `instance` — a `prompt_id` only means something to the ComfyUI that issued it.
-`server_info` lists the configured names under `instances` (`name -> host:port`).
+These tools then take an optional **`instance`** argument naming one. For that call only, the
+forwarded `--host`/`--port` come from the named entry; omit it (or pass `"default"`) and the call
+follows `COMFYUI_URL`/`COMFYUI_HOST` or the local default exactly as before. `server_info` lists
+the configured names under `instances` (`name -> host:port`).
+
+- **Submit, poll, stage:** `run_workflow`, `generate_image`, `run_template`, `job` and
+  `upload_file` — the five `COMFYUI_URL` reaches. Submit, poll and upload with the **same**
+  `instance`: a `prompt_id` only means something to the ComfyUI that issued it.
+- **Look up:** `nodes`, `search_models`, `validate_workflow`, `list_workflow_slots`,
+  `set_workflow_slot`, `system_stats` and `free_memory` are answered BY the named instance — its
+  node set, model folders, live VRAM — so an agent can check that a box has what a workflow needs
+  before sending it there (`validate_workflow(path, instance=...)`). `COMFYUI_URL` still does not
+  reach these: without `instance` they describe comfy-cli's own target, as documented below.
+  `system_stats`/`free_memory` need a comfy-cli whose `system-stats`/`free` take `--host`/`--port`;
+  with an older one the call says so instead of answering for the wrong machine.
 
 - Names are 1–64 letters, digits, `_`, `.` or `-`; `default` is reserved. Every URL obeys the
   `COMFYUI_URL` rules above, and the error names the entry (`COMFY_MCP_INSTANCES['gpu2']`). An
   unknown name fails before anything is spawned and lists the configured ones.
 - The choice lives in a context variable, so concurrent calls on different instances never cross.
-- Everything in **Not remoted** below still applies: the lifecycle, discovery and catalog tools take
-  no `instance` and act on **this** machine, so configuring instances never redirects a
-  `stop_comfyui` or an `install_node` to the wrong box.
+- Everything else in **Not remoted** below still applies: the lifecycle, install, log, template
+  and catalog tools take no `instance` and act on **this** machine, so configuring instances never
+  redirects a `stop_comfyui` or an `install_node` to the wrong box.
 - `fetch_outputs` takes no `instance`: `comfy download` finds the job's machine from the state file
   the submit wrote. For a job submitted with `wait=False` that file holds no outputs yet, and
   comfy-cli up to 1.29.0 then asks the **local** default server instead of the job's own — use a
